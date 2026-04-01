@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # ⚡ SysPulse — Advanced Server Monitoring Dashboard
 
 A real-time server monitoring dashboard built with Flask + WebSockets, featuring a sleek dark terminal UI.
@@ -76,3 +77,6 @@ syspulse/
 - **Frontend**: Vanilla JS, Chart.js, Socket.IO client
 - **Fonts**: JetBrains Mono + Syne
 - **Transport**: WebSockets (eventlet)
+=======
+# Server-Monitoring-app
+>>>>>>> 76ac907c7f0a6649b12fca30616e8e50679e0153
