@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  syspulse:
+    build: .
+    container_name: syspulse-monitor
+    ports:
+      - "5000:5000"
+    volumes:
+      # Mount Docker socket to monitor containers
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Mount /proc and /sys for accurate host metrics
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    privileged: false
