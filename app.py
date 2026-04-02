@@ -1,15 +1,17 @@
+import eventlet
+eventlet.monkey_patch()
+
 from flask import Flask, render_template, jsonify
 from flask_socketio import SocketIO, emit
 import psutil
 import time
-import threading
 import datetime
 import platform
 import socket
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = 'server-monitor-secret'
-socketio = SocketIO(app, cors_allowed_origins="*")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode='eventlet')
 
 # Alert thresholds
 ALERT_THRESHOLDS = {
@@ -21,8 +23,12 @@ ALERT_THRESHOLDS = {
 alerts = []
 
 def get_system_info():
+    try:
+        hostname = socket.gethostname()
+    except:
+        hostname = 'unknown'
     return {
-        'hostname': socket.gethostname(),
+        'hostname': hostname,
         'os': platform.system() + ' ' + platform.release(),
         'python': platform.python_version(),
         'arch': platform.machine(),
@@ -31,73 +37,95 @@ def get_system_info():
     }
 
 def get_cpu_info():
-    freq = psutil.cpu_freq()
-    return {
-        'percent': psutil.cpu_percent(interval=0.5),
-        'per_core': psutil.cpu_percent(percpu=True),
-        'count_logical': psutil.cpu_count(logical=True),
-        'count_physical': psutil.cpu_count(logical=False),
-        'freq_current': round(freq.current, 1) if freq else 0,
-        'freq_max': round(freq.max, 1) if freq else 0,
-    }
+    try:
+        freq = psutil.cpu_freq()
+        per_core = psutil.cpu_percent(percpu=True)
+        overall = psutil.cpu_percent()
+        return {
+            'percent': overall,
+            'per_core': per_core,
+            'count_logical': psutil.cpu_count(logical=True) or 1,
+            'count_physical': psutil.cpu_count(logical=False) or 1,
+            'freq_current': round(freq.current, 1) if freq else 0,
+            'freq_max': round(freq.max, 1) if freq else 0,
+        }
+    except Exception:
+        return {'percent': 0, 'per_core': [], 'count_logical': 1, 'count_physical': 1, 'freq_current': 0, 'freq_max': 0}
 
 def get_memory_info():
-    vm = psutil.virtual_memory()
-    swap = psutil.swap_memory()
-    return {
-        'total': round(vm.total / (1024**3), 2),
-        'used': round(vm.used / (1024**3), 2),
-        'free': round(vm.available / (1024**3), 2),
-        'percent': vm.percent,
-        'swap_total': round(swap.total / (1024**3), 2),
-        'swap_used': round(swap.used / (1024**3), 2),
-        'swap_percent': swap.percent
-    }
+    try:
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        return {
+            'total': round(vm.total / (1024**3), 2),
+            'used': round(vm.used / (1024**3), 2),
+            'free': round(vm.available / (1024**3), 2),
+            'percent': vm.percent,
+            'swap_total': round(swap.total / (1024**3), 2),
+            'swap_used': round(swap.used / (1024**3), 2),
+            'swap_percent': swap.percent
+        }
+    except Exception:
+        return {'total': 0, 'used': 0, 'free': 0, 'percent': 0, 'swap_total': 0, 'swap_used': 0, 'swap_percent': 0}
 
 def get_disk_info():
     disks = []
-    for partition in psutil.disk_partitions():
-        try:
-            usage = psutil.disk_usage(partition.mountpoint)
-            disks.append({
-                'device': partition.device,
-                'mountpoint': partition.mountpoint,
-                'fstype': partition.fstype,
-                'total': round(usage.total / (1024**3), 2),
-                'used': round(usage.used / (1024**3), 2),
-                'free': round(usage.free / (1024**3), 2),
-                'percent': usage.percent
-            })
-        except PermissionError:
-            continue
+    try:
+        for partition in psutil.disk_partitions(all=False):
+            try:
+                usage = psutil.disk_usage(partition.mountpoint)
+                disks.append({
+                    'device': partition.device,
+                    'mountpoint': partition.mountpoint,
+                    'fstype': partition.fstype,
+                    'total': round(usage.total / (1024**3), 2),
+                    'used': round(usage.used / (1024**3), 2),
+                    'free': round(usage.free / (1024**3), 2),
+                    'percent': usage.percent
+                })
+            except (PermissionError, OSError):
+                continue
+    except Exception:
+        pass
     return disks
 
 def get_network_info():
-    net_io = psutil.net_io_counters()
-    interfaces = []
-    for name, addrs in psutil.net_if_addrs().items():
-        for addr in addrs:
-            if addr.family == 2:  # AF_INET (IPv4)
-                interfaces.append({'name': name, 'ip': addr.address})
-                break
-    return {
-        'bytes_sent': round(net_io.bytes_sent / (1024**2), 2),
-        'bytes_recv': round(net_io.bytes_recv / (1024**2), 2),
-        'packets_sent': net_io.packets_sent,
-        'packets_recv': net_io.packets_recv,
-        'interfaces': interfaces[:5]
-    }
+    try:
+        net_io = psutil.net_io_counters()
+        interfaces = []
+        for name, addrs in psutil.net_if_addrs().items():
+            for addr in addrs:
+                if addr.family == 2:
+                    interfaces.append({'name': name, 'ip': addr.address})
+                    break
+        return {
+            'bytes_sent': round(net_io.bytes_sent / (1024**2), 2),
+            'bytes_recv': round(net_io.bytes_recv / (1024**2), 2),
+            'packets_sent': net_io.packets_sent,
+            'packets_recv': net_io.packets_recv,
+            'interfaces': interfaces[:6]
+        }
+    except Exception:
+        return {'bytes_sent': 0, 'bytes_recv': 0, 'packets_sent': 0, 'packets_recv': 0, 'interfaces': []}
 
 def get_top_processes():
     procs = []
-    for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'status']):
-        try:
-            info = p.info
-            if info['cpu_percent'] is not None:
-                procs.append(info)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    procs.sort(key=lambda x: x.get('cpu_percent', 0) or 0, reverse=True)
+    try:
+        for p in psutil.process_iter(['pid', 'name', 'cpu_percent', 'memory_percent', 'status']):
+            try:
+                info = p.info
+                procs.append({
+                    'pid': info['pid'],
+                    'name': info['name'] or 'unknown',
+                    'cpu_percent': round(info['cpu_percent'] or 0, 1),
+                    'memory_percent': round(info['memory_percent'] or 0, 1),
+                    'status': info['status'] or 'unknown'
+                })
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        procs.sort(key=lambda x: x['cpu_percent'], reverse=True)
+    except Exception:
+        pass
     return procs[:8]
 
 def get_docker_containers():
@@ -130,33 +158,35 @@ def check_alerts(cpu, memory, disk_percent):
         alerts = (new_alerts + alerts)[:20]  # keep last 20
     return new_alerts
 
-def background_emit():
-    """Push live stats to all connected clients every 2 seconds."""
-    while True:
-        time.sleep(2)
-        try:
-            cpu = get_cpu_info()
-            mem = get_memory_info()
-            disks = get_disk_info()
-            net = get_network_info()
-            procs = get_top_processes()
-            containers = get_docker_containers()
-            disk_max = max((d['percent'] for d in disks), default=0)
-            new_alerts = check_alerts(cpu['percent'], mem['percent'], disk_max)
+def build_stats():
+    cpu = get_cpu_info()
+    mem = get_memory_info()
+    disks = get_disk_info()
+    net = get_network_info()
+    procs = get_top_processes()
+    containers = get_docker_containers()
+    disk_max = max((d['percent'] for d in disks), default=0)
+    check_alerts(cpu['percent'], mem['percent'], disk_max)
+    return {
+        'cpu': cpu, 'memory': mem, 'disk': disks,
+        'network': net, 'processes': procs, 'containers': containers,
+        'alerts': alerts,
+        'timestamp': datetime.datetime.now().strftime('%H:%M:%S')
+    }
 
-            socketio.emit('stats_update', {
-                'cpu': cpu,
-                'memory': mem,
-                'disk': disks,
-                'network': net,
-                'processes': procs,
-                'containers': containers,
-                'alerts': alerts,
-                'new_alerts': new_alerts,
-                'timestamp': datetime.datetime.now().strftime('%H:%M:%S')
-            })
+def background_emit():
+    """Eventlet greenlet: push stats every 2 seconds."""
+    # Warm up cpu_percent (first call always returns 0.0)
+    psutil.cpu_percent(percpu=True)
+    psutil.cpu_percent()
+    eventlet.sleep(1)
+    while True:
+        try:
+            stats = build_stats()
+            socketio.emit('stats_update', stats)
         except Exception as e:
-            print(f"Error emitting stats: {e}")
+            print(f'[emit error] {e}')
+        eventlet.sleep(2)
 
 @app.route('/')
 def index():
@@ -165,24 +195,17 @@ def index():
 
 @app.route('/api/stats')
 def api_stats():
-    cpu = get_cpu_info()
-    mem = get_memory_info()
-    disks = get_disk_info()
-    net = get_network_info()
-    procs = get_top_processes()
-    containers = get_docker_containers()
-    return jsonify({
-        'cpu': cpu, 'memory': mem, 'disk': disks,
-        'network': net, 'processes': procs, 'containers': containers,
-        'alerts': alerts,
-        'timestamp': datetime.datetime.now().strftime('%H:%M:%S')
-    })
+    return jsonify(build_stats())
 
 @socketio.on('connect')
 def handle_connect():
-    print('Client connected')
+    print('Client connected — sending initial stats')
+    try:
+        emit('stats_update', build_stats())
+    except Exception as e:
+        print(f'[connect error] {e}')
 
 if __name__ == '__main__':
-    t = threading.Thread(target=background_emit, daemon=True)
-    t.start()
+    print('🚀 SysPulse starting on http://0.0.0.0:5000')
+    socketio.start_background_task(background_emit)
     socketio.run(app, host='0.0.0.0', port=5000, debug=False)
